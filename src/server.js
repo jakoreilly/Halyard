@@ -206,16 +206,25 @@ function createServer(ctx) {
   // every queued message and the whole reply history, with the phone simply
   // never hearing back and nothing anywhere explaining why.
   //
-  // `activeRun`. A question outliving the run that asked it is worse than no
-  // question - the relay hook denies on timeout, which is the safe default -
-  // and after a restart the phone should show no run rather than a run it can
-  // no longer cancel.
+  // `activeRun` itself is not. A question outliving the run that asked it is
+  // worse than no question - the relay hook denies on timeout, which is the
+  // safe default - and after a restart the phone should show no run rather
+  // than a run it can no longer cancel. What IS persisted is `savedRun`, a
+  // snapshot of the run in progress: when the watcher runs in its own process
+  // (`halyard serve` + `halyard watch`), a server restart mid-run used to make
+  // the run vanish from the phone - every activity post 404'd and the page read
+  // idle while new messages queued behind it with nothing saying why. After a
+  // boot, the first activity post carrying the saved runId adopts it back as
+  // the active run, so the phone sees it and Stop works again (the watcher polls
+  // the kill flag), while a watcher that died with the old server never posts
+  // and so never resurrects a run nobody is doing.
   const state = {
     inbox: [],
     notifications: [],
     lastFailed: null,
     asks: [],
     activeRun: null,
+    savedRun: null,
     transcripts: {},
     // {clientId, itemId, at}, capped at 200. Persisted alongside the queue - a
     // restart between a phone's send and its retry is exactly the window that
@@ -236,6 +245,10 @@ function createServer(ctx) {
     pairedAt: null,
   };
   const MAX_MISSED_TAPS = 10;
+  // A saved run older than this is taken to be dead rather than adopted.
+  const ORPHAN_RUN_MAX_MS = 6 * 60 * 60 * 1000;
+  // The run saved by the previous server, waiting for its watcher's next post.
+  let orphanRun = null;
 
   const MAX_ASKS = 20;
   const ASK_KEEP_MS = 10 * 60 * 1000;
@@ -266,6 +279,12 @@ function createServer(ctx) {
       if (Array.isArray(raw.recentClients)) state.recentClients = raw.recentClients;
       if (Array.isArray(raw.missedTaps)) state.missedTaps = raw.missedTaps.slice(-MAX_MISSED_TAPS);
       if (Number.isFinite(raw.pairedAt)) state.pairedAt = raw.pairedAt;
+      const r = raw.savedRun;
+      if (r && typeof r === 'object' && typeof r.runId === 'string' && Number.isFinite(r.startedAt)
+          && Date.now() - r.startedAt < ORPHAN_RUN_MAX_MS) {
+        state.savedRun = r;
+        orphanRun = r;
+      }
     };
     const bak = `${paths.state}.bak`;
     try {
@@ -299,6 +318,7 @@ function createServer(ctx) {
         recentClients: state.recentClients,
         missedTaps: state.missedTaps,
         pairedAt: state.pairedAt,
+        savedRun: state.savedRun,
       }));
     } catch (e) {
       log.error(`could not persist state: ${e.message}`);
@@ -1049,6 +1069,18 @@ ${ask.command}`;
 
   // --- run lifecycle -----------------------------------------------------
 
+  // Persists the run in progress (or its end) so a restarted server can adopt
+  // it back - see `savedRun` above. Clearing also drops any orphan still
+  // waiting, since a newer run start or end makes it stale.
+  function saveRun(run) {
+    orphanRun = null;
+    state.savedRun = run ? {
+      runId: run.runId, engine: run.engine, thread: run.thread, message: run.message,
+      model: run.model, modelLabel: run.modelLabel, startedAt: run.startedAt,
+    } : null;
+    saveState();
+  }
+
   route('POST', '/api/run/start', async (req, res) => {
     const b = await readJson(req);
     state.activeRun = {
@@ -1069,6 +1101,7 @@ ${ask.command}`;
       nudges: [],
     };
     runScope = { runId: state.activeRun.runId, rules: new Set() };
+    saveRun(state.activeRun);
     const t = transcriptFor(state.activeRun.engine);
     t.runId = state.activeRun.runId;
     t.lines = [];
@@ -1083,6 +1116,22 @@ ${ask.command}`;
 
   route('POST', '/api/run/activity', async (req, res) => {
     const b = await readJson(req);
+    // A run that outlived a server restart: take it back as the active run.
+    // Only on a matching runId, so an unrelated post never adopts a stale run.
+    if (!state.activeRun && orphanRun && b.runId === orphanRun.runId) {
+      const o = orphanRun;
+      orphanRun = null;
+      state.activeRun = {
+        runId: o.runId, engine: o.engine || '', thread: threads.normalize(o.thread),
+        message: o.message || '', model: o.model || '', modelLabel: o.modelLabel || o.model || '',
+        startedAt: o.startedAt, activity: '', killRequested: false, nudges: [],
+      };
+      runScope = { runId: o.runId, rules: new Set() };
+      const ot = transcriptFor(state.activeRun.engine);
+      if (ot.runId !== o.runId) { ot.runId = o.runId; ot.lines = []; ot.draft = ''; ot.seq += 1; }
+      log.info(`run ${o.runId} adopted after a server restart`);
+      bump('health', 'run');
+    }
     const engine = clampStr(b.engine, 32) || cfg.defaultEngine;
     const t = transcriptFor(engine);
     // Assigned ONLY when the field is present. This used to assign
@@ -1171,6 +1220,8 @@ ${ask.command}`;
 
   route('POST', '/api/run/end', async (req, res) => {
     persistRun(state.activeRun);
+    // Only when there is a saved run to clear: an idle end must not wake anyone.
+    if (state.savedRun) saveRun(null); else orphanRun = null;
     const had = !!state.activeRun;
     state.activeRun = null;
     runScope = { runId: null, rules: new Set() };
@@ -1180,6 +1231,8 @@ ${ask.command}`;
 
   route('POST', '/api/run/failed', async (req, res) => {
     persistRun(state.activeRun);
+    // Only when there is a saved run to clear: an idle end must not wake anyone.
+    if (state.savedRun) saveRun(null); else orphanRun = null;
     const b = await readJson(req);
     const reason = clampStr(b.reason, 2000) || 'unknown failure';
     // Persisted, because a run that takes the server down with it is exactly
