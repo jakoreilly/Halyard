@@ -593,7 +593,9 @@ function rawGet(url, headers = {}) {
 }
 
 async function withServer(fn, opts = {}) {
-  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halyard-test-'));
+  // opts.dir reuses a directory (and leaves it in place), so a test can boot a
+  // second server over the first one's state - i.e. a restart.
+  const dir = opts.dir || fs.mkdtempSync(path.join(os.tmpdir(), 'halyard-test-'));
   const paths = pathsmod.ensure(pathsmod.layout(dir));
   const cfg = configmod.load({ file: null, env: {}, cli: { port: 0, workspace: dir, ...(opts.cli || {}) } });
   const log = createLogger(path.join(dir, 'test.log'), 'error');
@@ -629,7 +631,7 @@ async function withServer(fn, opts = {}) {
     await fn({ call, base, token, paths, dir, cfg, app });
   } finally {
     await app.close();
-    try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* windows file locks */ }
+    if (!opts.dir) { try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* windows file locks */ } }
   }
 }
 
@@ -1180,6 +1182,33 @@ await checkAsync('queue: push, peek, pop, and the pop is destructive', () => wit
     assert.strictEqual(saved.activeRun, undefined);
     assert.strictEqual(saved.current, undefined);
   }));
+
+  await checkAsync('a run that outlives a server restart is adopted back by its own next activity post', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'halyard-test-'));
+    try {
+      await withServer(async ({ call }) => {
+        await call('POST', '/api/run/start', { runId: 'r1', engine: 'claude', thread: 'main', message: 'long job' });
+      }, { dir });
+      await withServer(async ({ call, paths }) => {
+        // Nothing posted yet: a watcher that died with the old server must not
+        // leave a phantom run on the phone.
+        assert.strictEqual((await call('GET', '/api/health')).body.activeRun, null);
+        await call('POST', '/api/run/activity', { runId: 'other', engine: 'claude', activity: 'Bash' });
+        assert.strictEqual((await call('GET', '/api/health')).body.activeRun, null, 'a different runId must not adopt it');
+        await call('POST', '/api/run/activity', { runId: 'r1', engine: 'claude', activity: 'Read' });
+        const run = (await call('GET', '/api/health')).body.activeRun;
+        assert.ok(run, 'the run must be back');
+        assert.strictEqual(run.runId, 'r1');
+        assert.strictEqual(run.message, 'long job');
+        assert.strictEqual(run.activity, 'Read');
+        assert.strictEqual((await call('POST', '/api/run/kill')).status, 200, 'Stop must work on the adopted run');
+        await call('POST', '/api/run/end', {});
+        assert.strictEqual(JSON.parse(fs.readFileSync(paths.state, 'utf8')).savedRun, null, 'run/end must clear the saved run');
+      }, { dir });
+    } finally {
+      try { fs.rmSync(dir, { recursive: true, force: true }); } catch (e) { /* windows file locks */ }
+    }
+  });
 
   await checkAsync('upload: over the limit is a 413, not a truncation', () => withServer(async ({ base, token, cfg }) => {
     const big = Buffer.alloc(cfg.maxUploadBytes + 1024, 0x61);
